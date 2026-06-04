@@ -1,6 +1,7 @@
 import { CardThemed, useTitle } from '@genshin-optimizer/common/ui'
 import { colorToRgbaString, hexToColor } from '@genshin-optimizer/common/util'
 import type { CharacterKey } from '@genshin-optimizer/gi/consts'
+import { allCharacterKeys } from '@genshin-optimizer/gi/consts'
 import { charKeyToLocGenderedCharKey } from '@genshin-optimizer/gi/consts'
 import type { GeneratedBuild } from '@genshin-optimizer/gi/db'
 import type { CharacterContextObj } from '@genshin-optimizer/gi/db-ui'
@@ -17,6 +18,8 @@ import {
 } from '@genshin-optimizer/gi/db-ui'
 import { getCharEle } from '@genshin-optimizer/gi/stats'
 import {
+  ensureOptimizeContext,
+  getOptimizeCanonicalPath,
   type ChartData,
   DataContext,
   FormulaDataWrapper,
@@ -38,31 +41,55 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
-  Navigate,
   Route,
   Routes,
   useMatch,
   useNavigate,
   useParams,
+  useLocation,
 } from 'react-router-dom'
 import type { BuildTcContexObj, SetBuildTcAction } from './BuildTcContext'
 import { BuildTcContext } from './BuildTcContext'
 import Content from './CharacterDisplay/Content'
 import TeamCharacterSelector from './TeamCharacterSelector'
 import TeamSetting from './TeamSetting'
+import { isTeamCharTabSegment } from './loadoutTabPath'
 
 export default function PageTeam() {
   const database = useDatabase()
+  const navigate = useNavigate()
   const { teamId } = useParams<{ teamId?: string }>()
-  const invalidKey = !teamId || !database.teams.keys.includes(teamId)
+  const team = useTeam(teamId ?? '')
 
   // An edit is triggered whenever a team gets opened even if no edits are done
   useEffect(() => {
-    if (invalidKey) return
+    if (!teamId) return
+    if (!database.teams.get(teamId)) return
     database.teams.set(teamId, { lastEdit: Date.now() })
-  }, [teamId, database.teams, invalidKey])
+  }, [teamId, database.teams])
 
-  if (invalidKey) return <Navigate to="/teams" />
+  useEffect(() => {
+    if (!teamId || team) return
+    const meta = database.dbMeta.get()
+    const characterKey =
+      meta.optCharKey ?? database.chars.keys[0] ?? undefined
+    if (!characterKey) {
+      navigate('/experiment', { replace: true })
+      return
+    }
+    const ctx = ensureOptimizeContext(database, {
+      characterKey,
+      teamCharId: meta.optTeamCharId,
+      teamId: meta.optTeamId,
+    })
+    navigate(getOptimizeCanonicalPath(ctx), { replace: true })
+  }, [teamId, team, database, navigate])
+
+  if (!teamId || !team) {
+    return (
+      <Skeleton variant="rectangular" width="100%" height={1000} />
+    )
+  }
 
   return (
     <Box display="flex" flexDirection="column" gap={1}>
@@ -83,40 +110,101 @@ const graphBuildAll: Record<string, GeneratedBuild[]> = {}
 function Page({ teamId }: { teamId: string }) {
   const database = useDatabase()
   const navigate = useNavigate()
+  const location = useLocation()
   const { silly } = useContext(SillyContext)
   const { gender } = useDBMeta()
 
   const team = useTeam(teamId)!
   const { loadoutData } = team
-  // use the current URL as the "source of truth" for characterKey and tab.
+  const pathSegments = location.pathname.split('/').filter(Boolean)
+
   const {
-    params: { characterKey: characterKeyRaw },
+    params: { characterKey: characterKeyFromMatch },
   } = useMatch({ path: '/teams/:teamId/:characterKey', end: false }) ?? {
     params: {},
   }
   const {
-    params: { tab },
-  } = useMatch({ path: '/teams/:teamId/:characterKey/:tab' }) ?? {
+    params: { tab: tabFromMatch },
+  } = useMatch({ path: '/teams/:teamId/:characterKey/:tab', end: true }) ?? {
     params: {},
   }
 
+  const segmentCharKey = pathSegments[2]
+  const segmentTab = pathSegments[3]
+  const characterKeyRaw = ((): CharacterKey | undefined => {
+    const fromMatch = characterKeyFromMatch as CharacterKey | undefined
+    if (fromMatch && allCharacterKeys.includes(fromMatch)) return fromMatch
+    if (
+      segmentCharKey &&
+      allCharacterKeys.includes(segmentCharKey as CharacterKey)
+    ) {
+      return segmentCharKey as CharacterKey
+    }
+    return undefined
+  })()
+
+  const tab = ((): string | undefined => {
+    if (tabFromMatch && isTeamCharTabSegment(tabFromMatch)) return tabFromMatch
+    if (segmentTab && isTeamCharTabSegment(segmentTab)) return segmentTab
+    if (
+      characterKeyRaw &&
+      location.pathname.endsWith(`/${characterKeyRaw}/optimize`)
+    ) {
+      return 'optimize'
+    }
+    return undefined
+  })()
+
   // validate characterKey
   const loadoutDatum = useMemo(() => {
-    const loadoutDatum = loadoutData.find(
+    if (!characterKeyRaw) return undefined
+    return loadoutData.find(
       (loadoutDatum) =>
         loadoutDatum?.teamCharId &&
         database.teamChars.get(loadoutDatum.teamCharId)?.key === characterKeyRaw
     )
-
-    return loadoutDatum
   }, [loadoutData, database.teamChars, characterKeyRaw])
 
   useEffect(() => {
     window.scrollTo({ top: 0 })
   }, [])
   useEffect(() => {
-    if (!loadoutDatum) navigate('', { replace: true })
-  }, [loadoutDatum, navigate])
+    if (loadoutDatum || !characterKeyRaw) return
+    if (tab === 'optimize') {
+      ensureOptimizeContext(database, {
+        characterKey: characterKeyRaw,
+        teamId,
+        teamCharId: database.dbMeta.get().optTeamCharId,
+      })
+      return
+    }
+    navigate(`/teams/${teamId}`, { replace: true })
+  }, [loadoutDatum, characterKeyRaw, tab, teamId, database, navigate])
+
+  // Recover from malformed URLs like /teams/:teamId/talent (missing characterKey).
+  useEffect(() => {
+    if (characterKeyRaw || !segmentTab || !isTeamCharTabSegment(segmentTab)) {
+      return
+    }
+    const meta = database.dbMeta.get()
+    const firstLoadout = loadoutData.find((ld) => ld?.teamCharId)
+    const slotCharKey = firstLoadout
+      ? database.teamChars.get(firstLoadout.teamCharId)?.key
+      : undefined
+    const ck = meta.optCharKey ?? slotCharKey
+    if (!ck) {
+      navigate(`/teams/${teamId}`, { replace: true })
+      return
+    }
+    navigate(`/teams/${teamId}/${ck}/${segmentTab}`, { replace: true })
+  }, [
+    characterKeyRaw,
+    segmentTab,
+    teamId,
+    database,
+    navigate,
+    loadoutData,
+  ])
 
   const teamCharId = loadoutDatum?.teamCharId
   const characterKey = database.teamChars.get(teamCharId)?.key
@@ -175,6 +263,30 @@ function Page({ teamId }: { teamId: string }) {
     }
   }, [charUIData, teamData])
 
+  const characterContent =
+    teamCharacterContextValue ? (
+      dataContextValue ? (
+        <TeamCharacterContext.Provider value={teamCharacterContextValue}>
+          <DataContext.Provider value={dataContextValue}>
+            <Box
+              sx={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 1,
+                p: 1,
+              }}
+            >
+              <InnerContent tab={tab} />
+            </Box>
+          </DataContext.Provider>
+        </TeamCharacterContext.Provider>
+      ) : (
+        fallback
+      )
+    ) : (
+      <TeamSetting teamId={teamId} teamData={teamData} />
+    )
+
   return (
     <Box sx={{ display: 'flex', gap: 1, flexDirection: 'column' }}>
       <CardThemed>
@@ -196,28 +308,7 @@ function Page({ teamId }: { teamId: string }) {
             }
           }}
         >
-          {teamCharacterContextValue ? (
-            dataContextValue ? (
-              <TeamCharacterContext.Provider value={teamCharacterContextValue}>
-                <DataContext.Provider value={dataContextValue}>
-                  <Box
-                    sx={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 1,
-                      p: 1,
-                    }}
-                  >
-                    <InnerContent tab={tab} />
-                  </Box>
-                </DataContext.Provider>
-              </TeamCharacterContext.Provider>
-            ) : (
-              fallback
-            )
-          ) : (
-            <TeamSetting teamId={teamId} teamData={teamData} />
-          )}
+          {characterContent}
         </Box>
       </CardThemed>
     </Box>
